@@ -37,7 +37,9 @@ typedef NS_ENUM(NSInteger, SideKind) { SideHeader, SideAll, SideOSLog, SideLevel
 
 @implementation MainWindowController {
     NSMutableArray<LogEntry *> *_all;
-    NSArray<LogEntry *> *_shown;
+    NSMutableArray<LogEntry *> *_shown;
+    NSMutableSet<NSString *> *_facilities;
+    BOOL _rebuildingSidebar;
     uint64_t _lastID;
     NSArray<SideItem *> *_sidebarItems;
     NSTimer *_timer;
@@ -62,7 +64,8 @@ typedef NS_ENUM(NSInteger, SideKind) { SideHeader, SideAll, SideOSLog, SideLevel
     if (!self) return nil;
 
     _all = [NSMutableArray array];
-    _shown = @[];
+    _shown = [NSMutableArray array];
+    _facilities = [NSMutableSet set];
     _shortFmt = [NSDateFormatter new]; _shortFmt.dateFormat = @"MMM d HH:mm:ss";
     _fullFmt = [NSDateFormatter new]; _fullFmt.dateStyle = NSDateFormatterMediumStyle; _fullFmt.timeStyle = NSDateFormatterMediumStyle;
 
@@ -181,6 +184,9 @@ static NSTableColumn *Column(NSString *ident, NSString *title, CGFloat width) {
 
 #pragma mark - Data
 
+// The most messages kept; older ones are dropped, so that a flood of messages does not make every refresh slower.
+static const NSUInteger kMaxMessages = 200000;
+
 - (void)reloadInitial:(BOOL)initial {
     if (_loading) return;
     _loading = YES;
@@ -194,8 +200,15 @@ static NSTableColumn *Column(NSString *ident, NSString *title, CGFloat width) {
                 BOOL stick = initial || [self isAtBottom];
                 [self->_all addObjectsFromArray:fresh];
                 for (LogEntry *e in fresh) if (e.msgID > self->_lastID) self->_lastID = e.msgID;
-                [self rebuildSidebar];
-                [self applyFilterScrollToEnd:stick];
+                BOOL newFacility = NO;
+                for (LogEntry *e in fresh) {
+                    if (![self->_facilities containsObject:e.facility]) { [self->_facilities addObject:e.facility]; newFacility = YES; }
+                }
+                BOOL trimmed = self->_all.count > kMaxMessages;
+                if (trimmed) [self->_all removeObjectsInRange:NSMakeRange(0, self->_all.count - kMaxMessages * 4 / 5)];
+                if (newFacility) [self rebuildSidebar];
+                if (initial || trimmed || ![self appendFresh:fresh scrollToEnd:stick])
+                    [self applyFilterScrollToEnd:stick];
             } else if (initial) {
                 [self applyFilterScrollToEnd:YES];
             }
@@ -205,8 +218,6 @@ static NSTableColumn *Column(NSString *ident, NSString *title, CGFloat width) {
 
 - (void)rebuildSidebar {
     SideItem *selected = _sidebar.selectedRow >= 0 ? _sidebarItems[_sidebar.selectedRow] : nil;
-    NSMutableSet *fac = [NSMutableSet set];
-    for (LogEntry *e in _all) [fac addObject:e.facility];
     NSMutableArray *items = [NSMutableArray arrayWithObjects:
         [SideItem kind:SideHeader title:@"LOG QUERIES" level:0],
         [SideItem kind:SideAll title:@"All Messages" level:0],
@@ -214,22 +225,26 @@ static NSTableColumn *Column(NSString *ident, NSString *title, CGFloat width) {
         [SideItem kind:SideLevel title:@"Errors" level:3],
         [SideItem kind:SideLevel title:@"Warnings & Errors" level:4],
         [SideItem kind:SideHeader title:@"FACILITIES" level:0], nil];
-    for (NSString *f in [fac.allObjects sortedArrayUsingSelector:@selector(compare:)])
+    for (NSString *f in [_facilities.allObjects sortedArrayUsingSelector:@selector(compare:)])
         [items addObject:[SideItem kind:SideFacility title:f level:0]];
     _sidebarItems = items;
     [_sidebar reloadData];
     NSUInteger idx = 1;
     for (NSUInteger i = 0; i < items.count; i++) if ([items[i] isEqualToItem:selected]) idx = i;
+    // Putting the selection back is not a change of the query
+    _rebuildingSidebar = YES;
     [_sidebar selectRowIndexes:[NSIndexSet indexSetWithIndex:idx] byExtendingSelection:NO];
+    _rebuildingSidebar = NO;
 }
 
-- (void)applyFilterScrollToEnd:(BOOL)scrollToEnd {
+// The messages that pass the sidebar item, the level popup and the search field
+- (NSPredicate *)currentPredicate {
     NSInteger minLevel = _levelPopup.indexOfSelectedItem - 1;      // -1 = all levels
     SideItem *side = _sidebar.selectedRow >= 0 ? _sidebarItems[_sidebar.selectedRow] : nil;
     if (side.kind == SideLevel) minLevel = minLevel < 0 ? side.level : MIN(minLevel, side.level);
     NSString *q = [_search.stringValue stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
 
-    NSPredicate *p = [NSPredicate predicateWithBlock:^BOOL(LogEntry *e, NSDictionary *b) {
+    return [NSPredicate predicateWithBlock:^BOOL(LogEntry *e, NSDictionary *b) {
         if (side.kind == SideFacility && ![e.facility isEqualToString:side.title]) return NO;
         if (side.kind == SideOSLog && !e.isOSLog) return NO;
         if (minLevel >= 0 && e.level > minLevel) return NO;
@@ -244,13 +259,34 @@ static NSTableColumn *Column(NSString *ident, NSString *title, CGFloat width) {
         }
         return YES;
     }];
-    _shown = [_all filteredArrayUsingPredicate:p];
+}
+
+- (BOOL)sortIsChronological {
+    NSSortDescriptor *sd = _table.sortDescriptors.firstObject;
+    return !sd || ([sd.key isEqualToString:@"time"] && sd.ascending);
+}
+
+// Adds the messages that arrived to the end of the list, when they belong there (a list in the order of time):
+// the rest of the list is not looked at again. NO when the list has to be built again.
+- (BOOL)appendFresh:(NSArray<LogEntry *> *)fresh scrollToEnd:(BOOL)scrollToEnd {
+    if (![self sortIsChronological]) return NO;
+    NSArray<LogEntry *> *matching = [fresh filteredArrayUsingPredicate:[self currentPredicate]];
+    if (matching.count) {
+        [_shown addObjectsFromArray:matching];
+        [_table noteNumberOfRowsChanged];
+    }
+    _status.stringValue = [NSString stringWithFormat:@"%lu of %lu messages", (unsigned long)_shown.count, (unsigned long)_all.count];
+    if (scrollToEnd && _shown.count) [_table scrollRowToVisible:_shown.count - 1];
+    if (matching.count && _table.selectedRowIndexes.count != 1) [self updateDetail];
+    return YES;
+}
+
+- (void)applyFilterScrollToEnd:(BOOL)scrollToEnd {
+    _shown = [[_all filteredArrayUsingPredicate:[self currentPredicate]] mutableCopy];
     [self applySort];
     [_table reloadData];
     _status.stringValue = [NSString stringWithFormat:@"%lu of %lu messages", (unsigned long)_shown.count, (unsigned long)_all.count];
-    NSSortDescriptor *sd = _table.sortDescriptors.firstObject;
-    BOOL chrono = !sd || ([sd.key isEqualToString:@"time"] && sd.ascending);
-    if (scrollToEnd && _shown.count && chrono) [_table scrollRowToVisible:_shown.count - 1];
+    if (scrollToEnd && _shown.count && [self sortIsChronological]) [_table scrollRowToVisible:_shown.count - 1];
     [self updateDetail];
 }
 
@@ -259,7 +295,7 @@ static NSTableColumn *Column(NSString *ident, NSString *title, CGFloat width) {
     if (!sd) return;
     NSString *key = sd.key;
     BOOL asc = sd.ascending;
-    _shown = [_shown sortedArrayWithOptions:NSSortStable usingComparator:^NSComparisonResult(LogEntry *a, LogEntry *b) {
+    _shown = [[_shown sortedArrayWithOptions:NSSortStable usingComparator:^NSComparisonResult(LogEntry *a, LogEntry *b) {
         NSComparisonResult r;
         if ([key isEqualToString:@"time"]) r = a.msgID < b.msgID ? NSOrderedAscending : (a.msgID > b.msgID ? NSOrderedDescending : NSOrderedSame);
         else if ([key isEqualToString:@"sender"]) r = [a.sender caseInsensitiveCompare:b.sender];
@@ -269,7 +305,7 @@ static NSTableColumn *Column(NSString *ident, NSString *title, CGFloat width) {
         else if ([key isEqualToString:@"category"]) r = [a.category caseInsensitiveCompare:b.category];
         else r = [a.message caseInsensitiveCompare:b.message];
         return asc ? r : (NSComparisonResult)-r;
-    }];
+    }] mutableCopy];
 }
 
 - (BOOL)isAtBottom {
@@ -374,7 +410,7 @@ static NSTableColumn *Column(NSString *ident, NSString *title, CGFloat width) {
 }
 
 - (void)tableViewSelectionDidChange:(NSNotification *)n {
-    if (n.object == _sidebar) [self applyFilterScrollToEnd:YES]; else [self updateDetail];
+    if (n.object == _sidebar) { if (!_rebuildingSidebar) [self applyFilterScrollToEnd:YES]; } else [self updateDetail];
 }
 
 - (void)tableView:(NSTableView *)tv sortDescriptorsDidChange:(NSArray *)old {
@@ -391,6 +427,7 @@ static NSTableColumn *Column(NSString *ident, NSString *title, CGFloat width) {
 /// Drops everything loaded so far; only newer messages appear afterwards.
 - (void)clearDisplay:(id)sender {
     [_all removeAllObjects];
+    [_facilities removeAllObjects];
     [self rebuildSidebar];
     [self applyFilterScrollToEnd:YES];
 }
