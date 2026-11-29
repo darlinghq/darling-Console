@@ -36,4 +36,6 @@ along with Darling.  If not, see <http://www.gnu.org/licenses/>.
 @interface ASLReader : NSObject
 /// Entries with ASLMessageID greater than afterID (all when afterID == 0), oldest first.
 + (NSArray<LogEntry *> *)fetchAfterID:(uint64_t)afterID;
+/// The count newest entries with ASLMessageID less than beforeID (the newest of all when beforeID == 0), oldest first.
++ (NSArray<LogEntry *> *)fetchNewest:(NSUInteger)count beforeID:(uint64_t)beforeID;
 @end

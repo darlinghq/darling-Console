@@ -43,7 +43,9 @@ typedef NS_ENUM(NSInteger, SideKind) { SideHeader, SideAll, SideOSLog, SideLevel
     uint64_t _lastID;
     NSArray<SideItem *> *_sidebarItems;
     NSTimer *_timer;
-    BOOL _loading;
+    BOOL _loading, _backfilling;
+    uint64_t _oldestID;                 // the oldest message in _all; older ones are loaded in the background
+    NSUInteger _generation;             // changes when the display is cleared, which ends a background load
 
     NSTableView *_sidebar, *_table;
     NSTextView *_detail;
@@ -186,6 +188,12 @@ static NSTableColumn *Column(NSString *ident, NSString *title, CGFloat width) {
 
 // The most messages kept; older ones are dropped, so that a flood of messages does not make every refresh slower.
 static const NSUInteger kMaxMessages = 200000;
+// What is left after the list was cut down, and how far the background load of old messages goes
+static const NSUInteger kKeepMessages = kMaxMessages * 4 / 5;
+// The first load takes only the newest messages, so the window is filled quickly. The older ones follow in the
+// background, in steps of this size, until kKeepMessages are held.
+static const NSUInteger kInitialMessages = 20000;
+static const NSUInteger kBackfillStep = 20000;
 
 - (void)reloadInitial:(BOOL)initial {
     if (_loading) return;
@@ -193,27 +201,85 @@ static const NSUInteger kMaxMessages = 200000;
     uint64_t after = initial ? 0 : _lastID;
     if (initial) _status.stringValue = @"Loading…";
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        NSArray<LogEntry *> *fresh = [ASLReader fetchAfterID:after];
+        NSArray<LogEntry *> *fresh = initial ? [ASLReader fetchNewest:kInitialMessages beforeID:0]
+                                             : [ASLReader fetchAfterID:after];
         dispatch_async(dispatch_get_main_queue(), ^{
             self->_loading = NO;
             if (fresh.count) {
                 BOOL stick = initial || [self isAtBottom];
                 [self->_all addObjectsFromArray:fresh];
                 for (LogEntry *e in fresh) if (e.msgID > self->_lastID) self->_lastID = e.msgID;
+                if (initial) self->_oldestID = fresh.firstObject.msgID;
                 BOOL newFacility = NO;
                 for (LogEntry *e in fresh) {
                     if (![self->_facilities containsObject:e.facility]) { [self->_facilities addObject:e.facility]; newFacility = YES; }
                 }
                 BOOL trimmed = self->_all.count > kMaxMessages;
-                if (trimmed) [self->_all removeObjectsInRange:NSMakeRange(0, self->_all.count - kMaxMessages * 4 / 5)];
+                if (trimmed) [self->_all removeObjectsInRange:NSMakeRange(0, self->_all.count - kKeepMessages)];
                 if (newFacility) [self rebuildSidebar];
                 if (initial || trimmed || ![self appendFresh:fresh scrollToEnd:stick])
                     [self applyFilterScrollToEnd:stick];
+                if (initial) [self backfillOlder];
             } else if (initial) {
                 [self applyFilterScrollToEnd:YES];
             }
         });
     });
+}
+
+// Loads the messages older than the first one held, one step at a time, until kKeepMessages are held or the store
+// has no more. The reading is done off the main thread.
+- (void)backfillOlder {
+    if (_backfilling || _oldestID <= 1 || _all.count >= kKeepMessages) return;
+    _backfilling = YES;
+    NSUInteger generation = _generation, step = MIN(kBackfillStep, kKeepMessages - _all.count);
+    uint64_t before = _oldestID;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSArray<LogEntry *> *older = [ASLReader fetchNewest:step beforeID:before];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self->_backfilling = NO;
+            if (generation != self->_generation) return;
+            if (!older.count) { self->_oldestID = 1; return; }
+            [self prependOlder:older];
+            [self backfillOlder];
+        });
+    });
+}
+
+// Puts older messages in front of the list. What the user is looking at (the scroll position and the selection)
+// stays where it is, unless the list was at its end, which it then keeps following.
+- (void)prependOlder:(NSArray<LogEntry *> *)older {
+    [_all insertObjects:older atIndexes:[NSIndexSet indexSetWithIndexesInRange:NSMakeRange(0, older.count)]];
+    _oldestID = older.firstObject.msgID;
+    BOOL newFacility = NO;
+    for (LogEntry *e in older) {
+        if (![_facilities containsObject:e.facility]) { [_facilities addObject:e.facility]; newFacility = YES; }
+    }
+    if (newFacility) [self rebuildSidebar];
+    if (![self sortIsChronological]) { [self applyFilterScrollToEnd:NO]; return; }
+
+    NSArray<LogEntry *> *matching = [older filteredArrayUsingPredicate:[self currentPredicate]];
+    if (!matching.count) return;
+    BOOL stick = [self isAtBottom];
+    NSScrollView *sv = _table.enclosingScrollView;
+    NSInteger anchor = _shown.count ? [_table rowAtPoint:sv.contentView.bounds.origin] : -1;
+    CGFloat anchorOffset = anchor >= 0 ? sv.contentView.bounds.origin.y - NSMinY([_table rectOfRow:anchor]) : 0;
+    NSIndexSet *selected = _table.selectedRowIndexes;
+
+    [_shown insertObjects:matching atIndexes:[NSIndexSet indexSetWithIndexesInRange:NSMakeRange(0, matching.count)]];
+    [_table reloadData];
+    if (selected.count) {
+        NSMutableIndexSet *moved = [NSMutableIndexSet indexSet];
+        [selected enumerateIndexesUsingBlock:^(NSUInteger i, BOOL *stop) { [moved addIndex:i + matching.count]; }];
+        [_table selectRowIndexes:moved byExtendingSelection:NO];
+    }
+    if (stick) {
+        [_table scrollRowToVisible:_shown.count - 1];
+    } else if (anchor >= 0) {
+        [sv.contentView scrollToPoint:NSMakePoint(0, NSMinY([_table rectOfRow:anchor + matching.count]) + anchorOffset)];
+        [sv reflectScrolledClipView:sv.contentView];
+    }
+    _status.stringValue = [NSString stringWithFormat:@"%lu of %lu messages", (unsigned long)_shown.count, (unsigned long)_all.count];
 }
 
 - (void)rebuildSidebar {
@@ -426,6 +492,8 @@ static const NSUInteger kMaxMessages = 200000;
 
 /// Drops everything loaded so far; only newer messages appear afterwards.
 - (void)clearDisplay:(id)sender {
+    _generation++;
+    _oldestID = 1;                      // no older messages are loaded back in
     [_all removeAllObjects];
     [_facilities removeAllObjects];
     [self rebuildSidebar];

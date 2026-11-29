@@ -39,14 +39,8 @@ static NSString *Get(aslmsg m, const char *key) {
     return s ?: @"";
 }
 
-+ (NSArray<LogEntry *> *)fetchAfterID:(uint64_t)afterID {
-    aslmsg q = asl_new(ASL_TYPE_QUERY);
-    if (afterID > 0) {
-        char buf[32]; snprintf(buf, sizeof buf, "%llu", afterID);
-        asl_set_query(q, ASL_KEY_MSG_ID, buf, ASL_QUERY_OP_GREATER | ASL_QUERY_OP_NUMERIC);
-    }
-    aslresponse res = asl_search(NULL, q);
-    asl_release(q);
+// Turns a list of ASL messages into entries, in the order of the list
+static NSMutableArray<LogEntry *> *EntriesFromResponse(aslresponse res) {
     NSMutableArray *out = [NSMutableArray array];
     if (!res) return out;
 
@@ -84,5 +78,29 @@ static NSString *Get(aslmsg m, const char *key) {
     }
     asl_release(res);
     return out;
+}
+
++ (NSArray<LogEntry *> *)fetchAfterID:(uint64_t)afterID {
+    aslmsg q = asl_new(ASL_TYPE_QUERY);
+    if (afterID > 0) {
+        char buf[32]; snprintf(buf, sizeof buf, "%llu", afterID);
+        asl_set_query(q, ASL_KEY_MSG_ID, buf, ASL_QUERY_OP_GREATER | ASL_QUERY_OP_NUMERIC);
+    }
+    aslresponse res = asl_search(NULL, q);
+    asl_release(q);
+    return EntriesFromResponse(res);
+}
+
+// asl_match(3) walks the store backwards from the newest message and stops after count messages, so the cost
+// follows count and not the size of the store.
++ (NSArray<LogEntry *> *)fetchNewest:(NSUInteger)count beforeID:(uint64_t)beforeID {
+    if (beforeID == 1) return @[];
+    size_t last = 0;
+    // A backwards search starts at the given id and goes down from there: the largest value starts at the newest
+    // message, and (last - 1) continues after an earlier call, as the documentation of asl_match describes.
+    size_t start = beforeID > 1 ? (size_t)(beforeID - 1) : (size_t)-1;
+    aslresponse res = asl_match(NULL, NULL, &last, start, count, 0, ASL_MATCH_DIRECTION_REVERSE);
+    NSMutableArray<LogEntry *> *out = EntriesFromResponse(res);
+    return [[out reverseObjectEnumerator] allObjects];
 }
 @end
